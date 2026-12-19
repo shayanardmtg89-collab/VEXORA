@@ -1,0 +1,140 @@
+name: Build VEXORA
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      GH_TOKEN: ${{ github.token }}
+
+    steps:
+      - name: Get VEXORA logo
+        uses: actions/checkout@v4
+
+      - name: Get official stable source
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag=$(gh api repos/2dust/v2rayNG/releases/latest --jq .tag_name)
+          echo "Official release: $tag" >> "$GITHUB_STEP_SUMMARY"
+          git clone --depth 1 --branch "$tag" --recurse-submodules \
+            https://github.com/2dust/v2rayNG.git official
+          wrapper=$(find official -type f -name gradlew -print -quit)
+          test -n "$wrapper"
+          echo "PROJECT=$(dirname "$(realpath "$wrapper")")" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - uses: android-actions/setup-android@v3
+
+      - name: Apply VEXORA branding
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/image-tools"
+          "$RUNNER_TEMP/image-tools/bin/pip" -q install Pillow
+          "$RUNNER_TEMP/image-tools/bin/python" - <<'PY'
+          import os, re
+          from pathlib import Path
+          import xml.etree.ElementTree as ET
+          from PIL import Image
+
+          app = Path(os.environ["PROJECT"]) / "app"
+          res = app / "src/main/res"
+          logo = Image.open("IMG_20261023_151654_372.png").convert("RGBA")
+
+          # Change the install ID, not the source-code namespace.
+          gradle = next(p for p in (app/"build.gradle.kts", app/"build.gradle") if p.exists())
+          text, n = re.subn(
+              r'''(?m)^(\s*applicationId\s*(?:=\s*)?)["'][^"'\n]+["']''',
+              r'\1"app.vexora.client"', gradle.read_text(), count=1)
+          if n != 1:
+              raise SystemExit("Application ID not recognized; stopping safely.")
+          gradle.write_text(text)
+
+          manifest = ET.parse(app/"src/main/AndroidManifest.xml")
+          node = manifest.getroot().find("application")
+          android = "{http://schemas.android.com/apk/res/android}"
+          label = node.get(android+"label", "")
+          if not label.startswith("@string/"):
+              raise SystemExit("Unexpected application label.")
+          key = re.escape(label.split("/")[-1])
+          pattern = rf'(<string\b[^>]*\bname="{key}"[^>]*>).*?(</string>)'
+          changed = 0
+          for p in res.glob("values*/*.xml"):
+              old = p.read_text()
+              new, count = re.subn(pattern, r"\g<1>VEXORA\2", old, flags=re.S)
+              if count:
+                  p.write_text(new)
+                  changed += count
+          if not changed:
+              raise SystemExit("Application name resource not found.")
+
+          # Replace only the launcher icon resources named in the manifest.
+          refs = {node.get(android+k) for k in ("icon", "roundIcon")} - {None}
+          if not refs:
+              raise SystemExit("Launcher icon not found.")
+          sizes = {"ldpi":36, "mdpi":48, "hdpi":72, "xhdpi":96,
+                   "xxhdpi":144, "xxxhdpi":192}
+          for ref in refs:
+              match = re.fullmatch(r"@(drawable|mipmap)/(\w+)", ref)
+              if not match:
+                  raise SystemExit("Unexpected launcher icon reference: "+ref)
+              kind, name = match.groups()
+              found = False
+              for folder in list(res.iterdir()):
+                  if folder.name.split("-")[0] != kind:
+                      continue
+                  for old in list(folder.glob(name+".*")):
+                      found = True
+                      size = next((v for k,v in sizes.items()
+                                   if k in folder.name.split("-")), 192)
+                      old.unlink()
+                      logo.resize((size,size), Image.Resampling.LANCZOS).save(folder/(name+".png"))
+              if not found:
+                  raise SystemExit("Missing launcher resource: "+ref)
+          PY
+
+      - name: Obtain native core if not included in source
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$PROJECT"
+          if grep -Eiq 'libv2ray|fileTree' app/build.gradle* &&
+             ! find app -iname 'libv2ray*.aar' | grep -q .; then
+            mkdir -p app/libs
+            gh release download --repo 2dust/AndroidLibXrayLite \
+              --pattern 'libv2ray.aar' --dir app/libs
+          fi
+
+      - name: Build installable test APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$PROJECT"
+          chmod +x gradlew
+          ./gradlew :app:assembleDebug --stacktrace
+          find app/build/outputs/apk -type f -name '*.apk' -print
+          mkdir -p "$GITHUB_WORKSPACE/VEXORA-APKs"
+          while IFS= read -r -d '' apk; do
+            name=${apk#app/build/outputs/apk/}
+            cp "$apk" "$GITHUB_WORKSPACE/VEXORA-APKs/VEXORA-${name//\//-}"
+          done < <(find app/build/outputs/apk -type f -name '*.apk' -print0)
+          test -n "$(ls -A "$GITHUB_WORKSPACE/VEXORA-APKs")"
+
+      - name: Save APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: VEXORA-test-APKs
+          path: VEXORA-APKs/*.apk
+          if-no-files-found: error
+          
