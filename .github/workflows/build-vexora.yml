@@ -34,9 +34,7 @@ jobs:
           distribution: temurin
           java-version: '21'
 
-      #- uses: android-actions/setup-android@v3
-
-      - name: Apply VEXORA branding
+      - name: Set app name and create launcher icons
         shell: bash
         run: |
           set -euo pipefail
@@ -44,67 +42,118 @@ jobs:
           "$RUNNER_TEMP/image-tools/bin/pip" -q install Pillow
           "$RUNNER_TEMP/image-tools/bin/python" - <<'PY'
           import os, re
-          from pathlib import Path
           import xml.etree.ElementTree as ET
-          from PIL import Image
+          from pathlib import Path
+          from PIL import Image, ImageOps
 
           app = Path(os.environ["PROJECT"]) / "app"
           res = app / "src/main/res"
-          logo = Image.open("IMG_20261023_151654_372.png").convert("RGBA")
+          manifest = app / "src/main/AndroidManifest.xml"
+          android = "{http://schemas.android.com/apk/res/android}"
 
-          # Change the install ID, not the source-code namespace.
+          def write(relative, text):
+              path = res / relative
+              path.parent.mkdir(parents=True, exist_ok=True)
+              path.write_text(text, encoding="utf-8")
+
           gradle = next(p for p in (app/"build.gradle.kts", app/"build.gradle") if p.exists())
-          text, n = re.subn(
+          text, count = re.subn(
               r'''(?m)^(\s*applicationId\s*(?:=\s*)?)["'][^"'\n]+["']''',
               r'\1"app.vexora.client"', gradle.read_text(), count=1)
-          if n != 1:
-              raise SystemExit("Application ID not recognized; stopping safely.")
+          assert count == 1, "Application ID not found"
           gradle.write_text(text)
 
-          manifest = ET.parse(app/"src/main/AndroidManifest.xml")
-          node = manifest.getroot().find("application")
-          android = "{http://schemas.android.com/apk/res/android}"
-          label = node.get(android+"label", "")
-          if not label.startswith("@string/"):
-              raise SystemExit("Unexpected application label.")
+          application = ET.parse(manifest).getroot().find("application")
+          label = application.get(android + "label", "")
+          assert label.startswith("@string/"), "Application label not found"
           key = re.escape(label.split("/")[-1])
           pattern = rf'(<string\b[^>]*\bname="{key}"[^>]*>).*?(</string>)'
           changed = 0
           for p in res.glob("values*/*.xml"):
               old = p.read_text()
-              new, count = re.subn(pattern, r"\g<1>VEXORA\2", old, flags=re.S)
-              if count:
+              new, n = re.subn(pattern, r"\g<1>VEXORA\2", old, flags=re.S)
+              if n:
                   p.write_text(new)
-                  changed += count
-          if not changed:
-              raise SystemExit("Application name resource not found.")
+                  changed += n
+          assert changed, "Name resource not found"
 
-          # Replace only the launcher icon resources named in the manifest.
-          refs = {node.get(android+k) for k in ("icon", "roundIcon")} - {None}
-          if not refs:
-              raise SystemExit("Launcher icon not found.")
-          sizes = {"ldpi":36, "mdpi":48, "hdpi":72, "xhdpi":96,
-                   "xxhdpi":144, "xxxhdpi":192}
-          for ref in refs:
-              match = re.fullmatch(r"@(drawable|mipmap)/(\w+)", ref)
-              if not match:
-                  raise SystemExit("Unexpected launcher icon reference: "+ref)
-              kind, name = match.groups()
-              found = False
-              for folder in list(res.iterdir()):
-                  if folder.name.split("-")[0] != kind:
-                      continue
-                  for old in list(folder.glob(name+".*")):
-                      found = True
-                      size = next((v for k,v in sizes.items()
-                                   if k in folder.name.split("-")), 192)
-                      old.unlink()
-                      logo.resize((size,size), Image.Resampling.LANCZOS).save(folder/(name+".png"))
-              if not found:
-                  raise SystemExit("Missing launcher resource: "+ref)
+          src = ImageOps.exif_transpose(
+              Image.open("IMG_20261023_151654_372.png")
+          ).convert("RGBA")
+          yellow = "#FFD400"
+          logo = Image.new("RGBA", src.size, yellow)
+          logo.alpha_composite(src)
+          logo = logo.convert("RGB")
+          sampler = Image.Resampling.LANCZOS
+
+          # Legacy icons: real PNGs in density-specific folders.
+          for density, size in {
+              "mdpi":48, "hdpi":72, "xhdpi":96,
+              "xxhdpi":144, "xxxhdpi":192
+          }.items():
+              folder = res / ("mipmap-" + density)
+              folder.mkdir(parents=True, exist_ok=True)
+              ImageOps.contain(logo, (size, size), method=sampler).save(
+                  folder / "vexora_launcher.png")
+
+          # Adaptive icon: keep the original logo centered in the safe area.
+          layer = Image.new("RGB", (432, 432), yellow)
+          art = ImageOps.contain(logo, (328, 328), method=sampler)
+          layer.paste(art, ((432-art.width)//2, (432-art.height)//2))
+          folder = res / "drawable-nodpi"
+          folder.mkdir(parents=True, exist_ok=True)
+          layer.save(folder / "vexora_art.png")
+
+          write("drawable/vexora_foreground.xml", '''
+          <bitmap xmlns:android="http://schemas.android.com/apk/res/android"
+              android:src="@drawable/vexora_art"
+              android:gravity="fill" />
+          '''.strip())
+          write("values/vexora_icon_colors.xml", '''
+          <resources><color name="vexora_icon_bg">#FFD400</color></resources>
+          '''.strip())
+          write("mipmap-anydpi-v26/vexora_launcher.xml", '''
+          <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+              <background android:drawable="@color/vexora_icon_bg"/>
+              <foreground android:drawable="@drawable/vexora_foreground"/>
+          </adaptive-icon>
+          '''.strip())
+
+          # Change only launcher-facing manifest icons, not service/notification icons.
+          target = "@mipmap/vexora_launcher"
+          for mf in (app/"src").glob("*/AndroidManifest.xml"):
+              text = mf.read_text()
+              root = ET.fromstring(text)
+              node = root.find("application")
+              if node is None:
+                  continue
+              launcher_names = set()
+              for child in node:
+                  for f in child.findall("intent-filter"):
+                      cats = {c.get(android+"name") for c in f.findall("category")}
+                      if "android.intent.category.LAUNCHER" in cats:
+                          launcher_names.add(child.get(android+"name"))
+
+              def update(m):
+                  tag = m.group()
+                  is_app = re.match(r"<application\b", tag) is not None
+                  name = re.search(r'\bandroid:name="([^"]+)"', tag)
+                  if not is_app and not (name and name[1] in launcher_names):
+                      return tag
+                  for attr in ("icon", "roundIcon"):
+                      pat = rf'\bandroid:{attr}="[^"]*"'
+                      if re.search(pat, tag):
+                          tag = re.sub(pat, f'android:{attr}="{target}"', tag)
+                      elif is_app and mf == manifest:
+                          tag = tag.replace("<application", f'<application android:{attr}="{target}"', 1)
+                  return tag
+
+              text = re.sub(r'<(?:application|activity-alias|activity)\b[^>]*>', update, text)
+              mf.write_text(text)
+          assert ET.parse(manifest).getroot().find("application").get(android+"icon") == target
           PY
 
-      - name: Obtain native core if not included in source
+      - name: Obtain native core if not included
         shell: bash
         run: |
           set -euo pipefail
@@ -116,25 +165,20 @@ jobs:
               --pattern 'libv2ray.aar' --dir app/libs
           fi
 
-      - name: Build installable test APK
+      - name: Build universal test APK
         shell: bash
         run: |
           set -euo pipefail
           cd "$PROJECT"
           chmod +x gradlew
-          ./gradlew :app:assembleDebug --stacktrace
-          find app/build/outputs/apk -type f -name '*.apk' -print
-          mkdir -p "$GITHUB_WORKSPACE/VEXORA-APKs"
-          while IFS= read -r -d '' apk; do
-            name=${apk#app/build/outputs/apk/}
-            cp "$apk" "$GITHUB_WORKSPACE/VEXORA-APKs/VEXORA-${name//\//-}"
-          done < <(find app/build/outputs/apk -type f -name '*.apk' -print0)
-          test -n "$(ls -A "$GITHUB_WORKSPACE/VEXORA-APKs")"
+          ./gradlew :app:assemblePlaystoreDebug --stacktrace
+          apk=$(find app/build/outputs/apk -type f -iname '*universal*.apk' -print -quit)
+          test -n "$apk"
+          cp "$apk" "$GITHUB_WORKSPACE/VEXORA-universal.apk"
 
       - name: Save APK
         uses: actions/upload-artifact@v4
         with:
-          name: VEXORA-test-APKs
-          path: VEXORA-APKs/*.apk
+          name: VEXORA-universal
+          path: VEXORA-universal.apk
           if-no-files-found: error
-          
